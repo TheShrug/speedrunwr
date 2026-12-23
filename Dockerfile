@@ -5,7 +5,7 @@
 # requires (composer.lock's ext-* requires, plus intl and pdo_pgsql). Shared
 # by every stage below so dev and production never drift from each other.
 # ---------------------------------------------------------------------------
-FROM php:8.3-fpm-alpine AS base
+FROM php:8.3-fpm-alpine3.24 AS base
 
 RUN apk add --no-cache nginx postgresql-libs postgresql16-client icu-libs oniguruma \
     && apk add --no-cache --virtual .build-deps postgresql-dev icu-dev oniguruma-dev \
