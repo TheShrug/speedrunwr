@@ -3,14 +3,15 @@
 # One PR per deploy: merge, dispatch Deploy, and wait for that run to finish before taking the next.
 # If the latest Deploy is not green, nothing merges until a human gets it green again.
 #
-# Deploy is dispatched explicitly because a merge made with GITHUB_TOKEN does not fire `push`.
+# Deploy is dispatched explicitly because a merge made with GITHUB_TOKEN does not fire `push`. For
+# the same reason Deploy's last job dispatches this workflow: `workflow_run` does not fire either.
 # This never checks out or runs PR code. Same file in every hosted repo except AUTO_FILES; the
 # reasoning is in the homelab vault, Conventions/Deploy Pipeline.
 name: Dependabot auto-merge
 
 on:
   workflow_run:
-    workflows: [CI, Deploy]
+    workflows: [CI]
     types: [completed]
   schedule:
     - cron: '17 15 * * *'
@@ -30,7 +31,6 @@ jobs:
     name: Merge one and deploy
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.name == 'Deploy' ||
       github.event.workflow_run.actor.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -47,11 +47,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          last=$(gh run list --workflow deploy.yml --branch "$BASE" --limit 1 --json status,conclusion --jq '.[0] | "\(.status)/\(.conclusion)"')
+          # Deploy dispatches this from its own last job, so give that run a moment to finish.
+          for try in 1 2 3 4 5 6 7 8; do
+            last=$(gh run list --workflow deploy.yml --branch "$BASE" --limit 1 --json status,conclusion --jq '.[0] | "\(.status)/\(.conclusion)"')
+            case "$last" in completed/*) break ;; esac
+            sleep 10
+          done
           case "$last" in
             completed/success) ;;
             completed/*) echo "::warning::paused: the last Deploy ended $last. Get it green first."; exit 0 ;;
-            *) echo "Deploy is $last; its completion re-runs this."; exit 0 ;;
+            *) echo "Deploy is $last; it starts this again when it succeeds."; exit 0 ;;
           esac
 
           # Major version, or minor while still 0.x, where semver allows breakage.

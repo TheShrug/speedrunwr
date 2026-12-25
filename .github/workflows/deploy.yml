@@ -213,3 +213,16 @@ jobs:
           else
             gh issue create --title "$TITLE" --label "type: bug" --assignee "$GITHUB_REPOSITORY_OWNER" --body "$BODY"
           fi
+
+  # Takes the next waiting Dependabot PR, if there is one.
+  next:
+    name: Start the next auto-merge
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: gh workflow run dependabot-automerge.yml --ref "$GITHUB_REF_NAME"
