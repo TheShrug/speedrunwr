@@ -188,3 +188,28 @@ jobs:
             exit 1
           fi
           echo "::warning::purge failed (exit $RC), the edge may be stale. Transient - read the body above."
+
+  # A red run nobody reads is how esavods stayed down for 29 hours. An assigned issue sends mail.
+  alert:
+    name: Open an issue on failure
+    needs: [test, deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: Production deploy failed
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          BODY="Deploy of $GITHUB_SHA failed: $RUN
+
+          Check the site first. Dependabot auto-merge is paused until a Deploy run succeeds."
+          N=$(gh issue list --state open --limit 100 --json number,title --jq "map(select(.title == \"$TITLE\"))[0].number // empty")
+          if [ -n "$N" ]; then
+            gh issue comment "$N" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --label "type: bug" --assignee "$GITHUB_REPOSITORY_OWNER" --body "$BODY"
+          fi

@@ -1,0 +1,97 @@
+# Merge Dependabot's security PRs once CI is green, then deploy them.
+#
+# One PR per deploy: merge, dispatch Deploy, and wait for that run to finish before taking the next.
+# If the latest Deploy is not green, nothing merges until a human gets it green again.
+#
+# Deploy is dispatched explicitly because a merge made with GITHUB_TOKEN does not fire `push`.
+# This never checks out or runs PR code. Same file in every hosted repo except AUTO_FILES; the
+# reasoning is in the homelab vault, Conventions/Deploy Pipeline.
+name: Dependabot auto-merge
+
+on:
+  workflow_run:
+    workflows: [CI, Deploy]
+    types: [completed]
+  schedule:
+    - cron: '17 15 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge one and deploy
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.name == 'Deploy' ||
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BASE: ${{ github.event.repository.default_branch }}
+      # A PR touching any other file waits for a human.
+      # npm is left out on purpose: public/js is a committed bundle that nothing here rebuilds, so a
+      # lockfile bump would close the alert while the old code kept shipping.
+      AUTO_FILES: '^composer\.(json|lock)$'
+    steps:
+      - name: Merge the first eligible PR
+        run: |
+          set -euo pipefail
+
+          last=$(gh run list --workflow deploy.yml --branch "$BASE" --limit 1 --json status,conclusion --jq '.[0] | "\(.status)/\(.conclusion)"')
+          case "$last" in
+            completed/success) ;;
+            completed/*) echo "::warning::paused: the last Deploy ended $last. Get it green first."; exit 0 ;;
+            *) echo "Deploy is $last; its completion re-runs this."; exit 0 ;;
+          esac
+
+          # Major version, or minor while still 0.x, where semver allows breakage.
+          line() { local v="${1#v}"; case "$v" in 0.*) echo "$v" | cut -d. -f1,2 ;; *) echo "${v%%.*}" ;; esac; }
+
+          # Prints why a PR must wait for a human; prints nothing if it may merge.
+          blocker() {
+            local pr=$1 sha=$2 msgs pairs a b ci
+            if gh pr view "$pr" --json files --jq '.files[].path' | grep -qvE "$AUTO_FILES"; then
+              echo "touches files outside AUTO_FILES"; return
+            fi
+            if [ "$(gh api "repos/$GH_REPO/pulls/$pr/commits" --jq 'length > 0 and all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)')" != true ]; then
+              echo "has a commit that is not Dependabot's"; return
+            fi
+            msgs=$(gh api "repos/$GH_REPO/pulls/$pr/commits" --jq '.[].commit.message')
+            pairs=$(grep -E '^(Bumps|Updates) ' <<< "$msgs" | sed -nE 's/.* from ([^ ]+) to ([^ ]+)$/\1 \2/p' || true)
+            if [ -z "$pairs" ] || [ "$(wc -l <<< "$pairs")" -lt "$(grep -c '^- dependency-name:' <<< "$msgs")" ]; then
+              echo "versions could not all be read"; return
+            fi
+            while read -r a b; do
+              if [ "$(line "$a")" != "$(line "${b%.}")" ]; then echo "breaking bump $a -> ${b%.}"; return; fi
+            done <<< "$pairs"
+            ci=$(gh run list --workflow ci.yml --commit "$sha" --event pull_request --limit 1 --json conclusion --jq '.[0].conclusion // "none"')
+            if [ "$ci" != success ]; then echo "CI is '$ci'"; fi
+          }
+
+          prs=$(gh pr list --app dependabot --base "$BASE" --limit 50 --json number,headRefOid,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | sort_by(.number)[] | "\(.number) \(.headRefOid)"')
+          while read -r pr sha; do
+            [ -n "$pr" ] || continue
+            why=$(blocker "$pr" "$sha")
+            if [ -n "$why" ]; then echo "#$pr waits: $why"; continue; fi
+            if ! gh pr merge "$pr" --merge --delete-branch --match-head-commit "$sha" < /dev/null; then
+              echo "#$pr did not merge, probably a conflict; Dependabot rebases it"; continue
+            fi
+            echo "#$pr merged"
+            for try in 1 2 3; do
+              if gh workflow run deploy.yml --ref "$BASE"; then exit 0; fi
+              sleep 10
+            done
+            echo "::error::#$pr merged but Deploy could not be started. Run it by hand."
+            exit 1
+          done <<< "$prs"
+          echo "nothing to merge"
